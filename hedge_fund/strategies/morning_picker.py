@@ -67,11 +67,11 @@ except ImportError:
 try:
     from stock_analyzer import (
         enrich_stock, generate_analysis_text, build_risk_hint,
-        summarize_for_feishu, split_wechat_message,
+        summarize_for_feishu, split_wechat_message, send_wechat_markdown,
     )
 except ImportError:
     enrich_stock = generate_analysis_text = build_risk_hint = None
-    summarize_for_feishu = split_wechat_message = None
+    summarize_for_feishu = split_wechat_message = send_wechat_markdown = None
 
 # 🌍 引入市场状态自适应引擎（牛/熊/震荡/超跌反弹 → 策略权重按时势重排）
 try:
@@ -1113,38 +1113,37 @@ class MorningStockPickerAgent:
             print("⚠️ 未配置 WECHAT_WEBHOOK（或 .env 未加载），跳过企业微信推送。请确认 .env 中存在有效 webhook。")
             return False
 
-        # 预拆分：单条超长自动再分段；每段前置「序号+股票名(代码)」抬头，避免个股消息混淆
+        # 预拆分：按 UTF-8 字节安全分段（企微 markdown 上限 4096 字节，不是字符）
         headers = getattr(self, "_last_chunk_headers", None)
         if split_wechat_message:
             flat = []
             for ci, c in enumerate(message_chunks):
                 header = headers[ci] if headers and ci < len(headers) else ""
-                flat.extend(split_wechat_message(c, max_len=1800, header=header))
+                flat.extend(split_wechat_message(c, max_bytes=3800, header=header))
         else:
             flat = message_chunks
 
+        if not flat:
+            print("⚠️ 没有可推送的早盘研报内容。")
+            return False
+        if send_wechat_markdown:
+            return send_wechat_markdown(wechat_url, flat, label="早盘研报")
+        # 极端降级：公共推送模块缺失时保留原发送逻辑，但同样检查 errcode
         success_all = True
         total = len(flat)
         for idx, part in enumerate(flat, 1):
-            payload = {
-                "msgtype": "markdown",
-                "markdown": {"content": part.replace("```", "")},
-            }
+            payload = {"msgtype": "markdown", "markdown": {"content": part.replace("```", "")}}
             try:
-                res = requests.post(
-                    wechat_url,
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
-                    timeout=10,
-                )
+                res = requests.post(wechat_url, json=payload,
+                                    headers={"Content-Type": "application/json"}, timeout=10)
                 if res.json().get("errcode") != 0:
                     print(f"⚠️ 企业微信推送分段 {idx}/{total} 返回异常: {res.text}")
                     success_all = False
             except Exception as e:
                 print(f"⚠️ 企业微信推送分段 {idx}/{total} 异常: {e}")
                 success_all = False
-            time.sleep(1)  # 节流，避免触发频率限制
-        print(f"📨 企业微信早盘研报分 {total} 段推送完成。")
+            time.sleep(1)
+        print(f"📨 企业微信早盘研报分 {total} 段推送结束：{'全部成功' if success_all else '存在失败'}。")
         return success_all
 
 
@@ -1155,5 +1154,11 @@ if __name__ == "__main__":
     print("==================================================")
     selected_items, message_chunks, report_md = agent.run_strategy_pipeline()
     if message_chunks:
-        agent.push_to_wechat_work(message_chunks)
-        print("🎉 选股研报与风控建议已成功发送！")
+        pushed = agent.push_to_wechat_work(message_chunks)
+        if pushed:
+            print("🎉 选股研报与风控建议已成功发送！")
+            sys.exit(0)
+        print("❌ 选股研报推送失败，请查看上方企业微信错误日志。")
+        sys.exit(1)
+    print("💡 今日无符合策略的早盘研报内容，无需推送。")
+    sys.exit(0)

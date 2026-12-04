@@ -67,11 +67,11 @@ except ImportError:
 try:
     from stock_analyzer import (
         enrich_stock, generate_analysis_text, build_risk_hint,
-        summarize_for_feishu, split_wechat_message,
+        summarize_for_feishu, split_wechat_message, send_wechat_markdown,
     )
 except ImportError:
     enrich_stock = generate_analysis_text = build_risk_hint = None
-    summarize_for_feishu = split_wechat_message = None
+    summarize_for_feishu = split_wechat_message = send_wechat_markdown = None
 
 # 🧠 引入持仓分析的经验记忆（自动进化 Skill）：复盘结果沉淀为经验，降低误判
 try:
@@ -347,7 +347,7 @@ class EveningReviewAgent:
         if not active_tracking:
             print("💡 当前没有需要更新复盘的活跃股票。")
             self.save_tracker(tracker_data)
-            return
+            return True
 
         # 3. 批量获取腾讯最新行情
         tc_codes = [to_market_code(i["code"]) for i in active_tracking]
@@ -492,7 +492,7 @@ class EveningReviewAgent:
         self.update_skills_postmortem(tracker_data)
         # 🧠 自动升级推送策略 Skill（真实胜率 + 盈亏归因 + 参数迭代），失败不影响推送
         self._evolve_push_skill(tracker_data)
-        self.push_wechat_summary(review_summary, tracker_data)
+        return self.push_wechat_summary(review_summary, tracker_data)
 
     # ==========================================
     # 🚨 3. 盘中实时监控：止损/止盈 抛售提醒（不收盘，仅提醒）
@@ -575,19 +575,22 @@ class EveningReviewAgent:
             print("✅ 盘中监控：所有持仓均在安全区间内，无需抛售提醒。")
 
     def _send_markdown_parts(self, content: str) -> bool:
-        """企业微信分段发送：单条超长自动按 1800 字拆分，避免风控封锁。"""
-        url = WECHAT_WEBHOOK
-        if not url:
-            return False
-        parts = split_wechat_message(content, 1800) if split_wechat_message else [content]
+        """企业微信按 UTF-8 字节安全分段发送（单条上限 4096 字节）。"""
+        parts = split_wechat_message(content, max_bytes=3800) if split_wechat_message else [content]
+        if send_wechat_markdown:
+            return send_wechat_markdown(WECHAT_WEBHOOK, parts, label="晚间复盘")
+        # 极端降级：公共模块缺失时保留检查，确保失败可被入口感知
         ok = True
         for p in parts:
             payload = {"msgtype": "markdown", "markdown": {"content": p.replace("```", "")}}
             try:
-                res = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=10)
+                res = requests.post(WECHAT_WEBHOOK, json=payload,
+                                    headers={"Content-Type": "application/json"}, timeout=10)
                 if res.json().get("errcode") != 0:
+                    print(f"⚠️ 企业微信推送返回异常: {res.text}")
                     ok = False
-            except Exception:
+            except Exception as e:
+                print(f"⚠️ 企业微信推送异常: {e}")
                 ok = False
             time.sleep(1)
         return ok
@@ -615,8 +618,12 @@ class EveningReviewAgent:
         lines.append("-----------------------------------")
         lines.append("💡 风险提示：抛售提醒仅供参考，请结合自身风险偏好与盘面决策。")
 
-        self._send_markdown_parts("\n".join(lines))
-        print(f"🚨 盘中抛售提醒已推送（共 {len(alerts)} 只）！")
+        pushed = self._send_markdown_parts("\n".join(lines))
+        if pushed:
+            print(f"🚨 盘中抛售提醒已推送（共 {len(alerts)} 只）！")
+        else:
+            print(f"❌ 盘中抛售提醒推送失败（共 {len(alerts)} 只），请查看上方错误日志。")
+        return pushed
 
     def _evolve_push_skill(self, tracker_data: List[Dict]):
         """自动升级推送策略 Skill：真实胜率→盈亏归因→参数迭代→版本化文档。"""
@@ -731,9 +738,13 @@ class EveningReviewAgent:
         out.append("💡 *以上个股已归档静默：下周一起不再重复推送止损；若重新满足选股策略入选，将重新提示。*")
         return out
 
-    def push_wechat_summary(self, summary_list: List[Dict], all_tracker_data: List[Dict]):
-        if not WECHAT_WEBHOOK or not summary_list:
-            return
+    def push_wechat_summary(self, summary_list: List[Dict], all_tracker_data: List[Dict]) -> bool:
+        if not summary_list:
+            print("💡 晚间复盘无持仓摘要，无需推送。")
+            return True
+        if not WECHAT_WEBHOOK:
+            print("⚠️ 未配置 WECHAT_WEBHOOK，跳过晚间复盘推送。")
+            return False
 
         today_str = time.strftime("%Y-%m-%d")
         chunk_size = 3
@@ -769,6 +780,7 @@ class EveningReviewAgent:
 
         # 🚨 今日触发离场的标的（需抛售清单）
         closed_today = [s for s in summary_list if s["just_closed_today"]]
+        all_ok = True
 
         for page, i in enumerate(range(0, len(summary_list), chunk_size), 1):
             chunk = summary_list[i:i + chunk_size]
@@ -863,6 +875,10 @@ class EveningReviewAgent:
             full_msg = "\n".join(lines)
             if self._send_markdown_parts(full_msg):
                 print(f"🎉 晚间复盘报告 [{page}/{total_chunks}] 已成功推送！")
+            else:
+                print(f"❌ 晚间复盘报告 [{page}/{total_chunks}] 推送失败，请查看上方错误日志。")
+                all_ok = False
+        return all_ok
 
 
 if __name__ == "__main__":
@@ -881,4 +897,5 @@ if __name__ == "__main__":
         print("==================================================")
         print("🌙 Agent 2 [晚间复盘 Agent] 启动，开始数据结算与推送...")
         print("==================================================")
-        agent.run_evening_review()
+        ok = agent.run_evening_review()
+        sys.exit(0 if ok else 1)

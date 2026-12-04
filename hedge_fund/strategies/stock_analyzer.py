@@ -18,6 +18,11 @@ import re
 import sys
 import time
 
+try:
+    import requests
+except ImportError:  #  pragma: no cover
+    requests = None
+
 
 def _ensure_repo_root_on_path():
     """
@@ -514,34 +519,56 @@ def summarize_for_feishu(analysis_text: str, limit: int = 300) -> str:
 # ──────────────────────────────────────────────────────────────
 # 4. 企业微信分段推送工具（防封锁）
 # ──────────────────────────────────────────────────────────────
-def split_wechat_message(text: str, max_len: int = 1800, header: str = "") -> list:
-    """
-    把超长消息按『自然边界』拆分为多条，避免企业微信单条过长被风控封锁。
-    优先按换行/分隔符切，其次硬切；返回若干条字符串。
+# 企业微信群机器人 markdown.content 上限为 4096【字节】（不是字符）。
+# 中文 utf8 通常 3 字节、emoji 4 字节，按 1800 字符切分会超限；统一按字节安全切分。
+WECHAT_MARKDOWN_MAX_BYTES = 4096
+WECHAT_SAFE_BYTES = max(512, int(os.environ.get("WECHAT_SAFE_BYTES", "3800")))
 
-    header：可选抬头（如『【3/5】贵州茅台(600519)』）。提供时拆出的【每一段】都会
-            前置该抬头并标注段号，避免多只个股拆段后消息混淆、看不出属于哪只票。
+
+def _utf8_prefix_by_bytes(text: str, max_bytes: int) -> str:
+    """按 utf8 字节截取前缀，绝不截断多字节字符。"""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    cut = raw[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def split_wechat_message(text: str, max_bytes: int = WECHAT_SAFE_BYTES, header: str = "") -> list:
+    """按【UTF-8 字节】安全分段，确保企业微信 markdown.content 不超过 4096 字节。
+
+    优先按换行自然边界切，单行超长则硬切；header 提供时每一段都前置抬头和段号，
+    且抬头占用也计入字节预算，避免多只个股拆段后混淆或再次超限。
     """
     if not text:
         return []
-    # 若传了抬头，正文可用长度要扣掉抬头与段号占位，确保拼接后仍不超长
-    body_max = max_len
-    if header:
-        body_max = max(200, max_len - len(header) - 16)
+    max_bytes = min(int(max_bytes), WECHAT_MARKDOWN_MAX_BYTES)
+    header = _utf8_prefix_by_bytes(header, max(0, max_bytes - 64)) if header else ""
+    # 为段号/换行预留 32 字节
+    body_max = max(128, max_bytes - len(header.encode("utf-8")) - 32)
 
     chunks = []
     cur = ""
     for line in text.split("\n"):
-        if len(cur) + len(line) + 1 <= body_max:
-            cur = (cur + "\n" + line).strip() if cur else line
-        else:
-            if cur:
-                chunks.append(cur)
-            # 单行超长则硬切
-            while len(line) > body_max:
-                chunks.append(line[:body_max])
-                line = line[body_max:]
-            cur = line
+        candidate = (cur + "\n" + line) if cur else line
+        if len(candidate.encode("utf-8")) <= body_max:
+            cur = candidate
+            continue
+        if cur:
+            chunks.append(cur)
+        # 单行超长：按字节硬切，保证每段都是合法 utf8
+        while len(line.encode("utf-8")) > body_max:
+            piece = _utf8_prefix_by_bytes(line, body_max)
+            if not piece:
+                break
+            chunks.append(piece)
+            line = line[len(piece):]
+        cur = line
     if cur:
         chunks.append(cur)
 
@@ -551,6 +578,59 @@ def split_wechat_message(text: str, max_len: int = 1800, header: str = "") -> li
     if header:
         return [f"{header}\n{chunks[0]}"]
     return chunks
+
+
+def send_wechat_markdown(webhook: str, parts: list, label: str = "企业微信", max_retries: int = 2) -> bool:
+    """统一发送企业微信 markdown 分段：字节校验 + HTTP/errcode 检查 + 失败重试 + 明确日志。
+
+    返回 True 仅表示所有分段均发送成功；任一分段失败返回 False，供入口以非零码退出，
+    让 GitHub Actions 显示失败，避免『日志绿色但群里没消息』。
+    """
+    if not webhook or not webhook.startswith("http"):
+        print(f"⚠️ [{label}] 未配置有效 WECHAT_WEBHOOK，跳过推送。")
+        return False
+    if requests is None:
+        print(f"❌ [{label}] requests 未安装，无法推送。")
+        return False
+    if not parts:
+        print(f"⚠️ [{label}] 没有可推送的内容。")
+        return False
+
+    ok = True
+    total = len(parts)
+    for idx, part in enumerate(parts, 1):
+        size = len(part.encode("utf-8"))
+        if size > WECHAT_MARKDOWN_MAX_BYTES:
+            print(f"❌ [{label}] 分段 {idx}/{total} 为 {size} 字节，超过 4096 字节上限，跳过。")
+            ok = False
+            continue
+        payload = {"msgtype": "markdown", "markdown": {"content": part.replace("```", "")}}
+        sent = False
+        last_err = ""
+        for attempt in range(1, max_retries + 1):
+            try:
+                res = requests.post(webhook, json=payload,
+                                    headers={"Content-Type": "application/json"}, timeout=10)
+                try:
+                    data = res.json()
+                except ValueError:
+                    data = {}
+                if res.status_code == 200 and data.get("errcode") == 0:
+                    print(f"✅ [{label}] 分段 {idx}/{total} 推送成功（{size} 字节）。")
+                    sent = True
+                    break
+                last_err = f"HTTP {res.status_code}, errcode={data.get('errcode')}, errmsg={data.get('errmsg')}"
+            except Exception as e:  # noqa: BLE001
+                last_err = f"{type(e).__name__}: {e}"
+            if attempt < max_retries:
+                print(f"⚠️ [{label}] 分段 {idx}/{total} 第 {attempt} 次失败：{last_err}；重试...")
+                time.sleep(2)
+        if not sent:
+            print(f"❌ [{label}] 分段 {idx}/{total} 推送失败：{last_err}")
+            ok = False
+        time.sleep(1)  # 节流，避免触发频率限制
+    print(f"📨 [{label}] 推送结束：{total} 段，{'全部成功' if ok else '存在失败'}。")
+    return ok
 
 
 if __name__ == "__main__":

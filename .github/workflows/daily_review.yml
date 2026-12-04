@@ -3,8 +3,8 @@ name: Daily Quant Morning & Evening Workflow
 on:
   workflow_dispatch:
   schedule:
-    - cron: '40 1 * * 1-5'  # 早上选股 (UTC 01:40 = 北京时间 09:40)
-    - cron: '0 10 * * 1-5'  # 晚间复盘 (UTC 10:00 = 北京时间 18:00)
+    - cron: '35 1 * * 1-5'  # 早上选股 (UTC 01:35 = 北京时间 09:35，避开整点高负载)
+    - cron: '5 10 * * 1-5'  # 晚间复盘 (UTC 10:05 = 北京时间 18:05，避开整点高负载)
 
 permissions:
   contents: write
@@ -17,7 +17,8 @@ jobs:
   morning-picker:
     name: Run Morning Stock Picker
     runs-on: ubuntu-latest
-    if: github.event.schedule == '40 1 * * 1-5' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 20
+    if: github.event.schedule == '35 1 * * 1-5' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +46,7 @@ jobs:
         run: python hedge_fund/strategies/morning_picker.py
 
       - name: Commit and Push Pick History
+        if: always()  # 推送失败也保存选股历史，便于补跑与审计
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
@@ -58,7 +60,8 @@ jobs:
   evening-review:
     name: Run Evening Review
     runs-on: ubuntu-latest
-    if: github.event.schedule == '0 10 * * 1-5' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 30
+    if: github.event.schedule == '5 10 * * 1-5' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +89,7 @@ jobs:
         run: python hedge_fund/strategies/evening_review.py
 
       - name: Commit and Push Evening Review Changes
+        if: always()  # 推送失败也保存复盘状态，便于补跑与审计
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
