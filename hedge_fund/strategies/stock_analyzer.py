@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import time
+import importlib.util
 
 try:
     import requests
@@ -41,20 +42,56 @@ def _ensure_repo_root_on_path():
 _ensure_repo_root_on_path()
 
 # 🔧 数据源（多源兜底导入，确保 CNStockDataFetcher 一定可用）
-try:
-    from hedge_fund.data.cn_stock_data import CNStockDataFetcher, get_market_snapshot
-except ImportError:
-    try:
-        from data.cn_stock_data import CNStockDataFetcher, get_market_snapshot
-    except ImportError:
-        CNStockDataFetcher = None
+def _load_cn_stock_data_by_path():
+    """按文件路径直接加载 cn_stock_data.py，绕开 hedge_fund/data/__init__.py。
+
+    ⚠️ 关键修复（线上财务/资金/消息面整段"暂无"的根因）：
+      `hedge_fund/data/__init__.py` 顶层 import 了 cached/client/models，
+      它们依赖 pydantic 等第三方库。Actions 环境只 `pip install requests`，
+      未装 pydantic → 任何 `from hedge_fund.data.cn_stock_data import ...`
+      都会先执行 __init__.py 抛 ImportError，导致 CNStockDataFetcher=None，
+      财务/资金/舆情全走"暂无"降级模板（多空分数也随之每次固定 30/70）。
+      cn_stock_data.py 本身只依赖 requests + 标准库，故按文件路径加载可彻底绕开包级依赖。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(os.path.dirname(here), "data", "cn_stock_data.py"),      # hedge_fund/data/
+        os.path.join(here, "cn_stock_data.py"),                               # 同目录
+        os.path.join(here, "data", "cn_stock_data.py"),                       # strategies/data/
+    ]
+    for fp in candidates:
+        if not os.path.isfile(fp):
+            continue
         try:
-            from hedge_fund.data.cn_stock_data import get_market_snapshot
+            spec = importlib.util.spec_from_file_location("_cn_stock_data_direct", fp)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return getattr(mod, "CNStockDataFetcher", None), getattr(mod, "get_market_snapshot", None)
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ 按路径加载 cn_stock_data 失败({fp}): {e}")
+    return None, None
+
+
+CNStockDataFetcher = None
+get_market_snapshot = None
+try:
+    _Fetcher, _Snap = _load_cn_stock_data_by_path()
+    if _Fetcher is not None:
+        CNStockDataFetcher = _Fetcher
+        get_market_snapshot = _Snap
+except Exception as e:  # noqa: BLE001
+    print(f"⚠️ 数据源直接加载异常: {e}")
+
+# 最后兜底：常规包导入（本地有完整依赖时可用）
+if CNStockDataFetcher is None:
+    try:
+        from hedge_fund.data.cn_stock_data import CNStockDataFetcher, get_market_snapshot
+    except ImportError:
+        try:
+            from data.cn_stock_data import CNStockDataFetcher, get_market_snapshot
         except ImportError:
-            try:
-                from data.cn_stock_data import get_market_snapshot
-            except ImportError:
-                get_market_snapshot = None
+            CNStockDataFetcher = None
+            get_market_snapshot = None
 
 # 🔧 LLM（可选，缺失/无 key 时降级为模板）
 try:

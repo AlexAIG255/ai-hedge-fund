@@ -973,7 +973,10 @@ class MorningStockPickerAgent:
             "TRIPLE_VOLUME",
         ]
 
-        # 📌 各策略配额：每个策略抽取 2~3 个 TrendIQ 评分最高且过关的优质标的
+        # 📌 各策略配额：每个策略桶只精选 2 只 TrendIQ 最高且过关的标的
+        #    用户需求：推送要精简、针对性强，每个策略桶 2 只并做仔细分析，
+        #    避免旧版 8 桶 × 3 只 = 24 只候选导致消息刷屏、内容雷同。
+        per_bucket = max(1, int(os.environ.get("PICKS_PER_BUCKET", "2")))
         for strat_key in all_strategy_keys:
             bucket = strategy_buckets.get(strat_key, [])
             bucket_sorted = sorted(bucket, key=lambda x: x.get("trend_iq", 0), reverse=True)
@@ -983,7 +986,7 @@ class MorningStockPickerAgent:
                     selected_candidates.append(item)
                     used_codes.add(item["code"])
                     strat_count += 1
-                    if strat_count >= 3:
+                    if strat_count >= per_bucket:
                         break
 
         print(f"🔍 启动多源价格校验，共 {len(selected_candidates)} 只标的...")
@@ -1001,13 +1004,20 @@ class MorningStockPickerAgent:
 
         final_items, _ = self.filter_three_day_duplicates(approved_candidates)
 
+        # 🎯 全局精选上限：每个策略桶已限 2 只，此处再做一次全局 TrendIQ Top-N 收口，
+        #    确保推送量可控（默认最多 12 只）。设 0 表示不限制。
+        max_picks = int(os.environ.get("MAX_DAILY_PICKS", "12"))
+        if max_picks > 0 and len(final_items) > max_picks:
+            final_items = sorted(final_items, key=lambda x: -float(x.get("trend_iq", 0)))[:max_picks]
+            print(f"🎯 全局精选收口至 {max_picks} 只（TrendIQ Top-N）。")
+
         if not final_items:
             print("⚠️ 过滤去重后，今日无新推荐标的。")
             return [], [], ""
 
         # 🔬 多维数据富集 + 文字分析（财报/股息/资金面/舆情 + LLM 点评，带降级）
         if enrich_stock and generate_analysis_text:
-            analysis_limit = int(os.environ.get("ANALYSIS_MAX_STOCKS", "8"))
+            analysis_limit = int(os.environ.get("ANALYSIS_MAX_STOCKS", "20"))
             print(f"🔬 开始为 {len(final_items)} 只标的补充财报/股息/资金面/舆情分析...")
             for idx, it in enumerate(final_items):
                 code = str(it.get("code", "")).strip()
@@ -1047,7 +1057,7 @@ class MorningStockPickerAgent:
         # 📱 构造最终推送消息（加入建议建仓价、风控、股息率、资金面、风险、多维分析）
         message_chunks = []
         chunk_headers = []   # 与 message_chunks 同序：拆段时给每段前置的抬头，避免个股混淆
-        council_limit = int(os.environ.get("COUNCIL_MAX_STOCKS", "5"))
+        council_limit = int(os.environ.get("COUNCIL_MAX_STOCKS", "20"))
         total_picks = len(final_items)
         for idx, i in enumerate(final_items):
             strat = strategy_name(i.get("strategy_key", i.get("strategy", "")))

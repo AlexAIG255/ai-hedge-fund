@@ -747,29 +747,22 @@ class EveningReviewAgent:
             return False
 
         today_str = time.strftime("%Y-%m-%d")
-        chunk_size = 3
-        total_chunks = (len(summary_list) + chunk_size - 1) // chunk_size
 
-        # 🔬 晚间复盘给持仓股补多维分析（财报/盘面/资金面/消息面，带降级；默认开启）
-        do_analysis = os.environ.get("EVENING_ANALYSIS", "true").lower() in ["true", "1", "yes"]
-        if do_analysis and enrich_stock and generate_analysis_text:
-            print("🔬 晚间复盘补充持仓股多维分析...")
-            for s in summary_list:
-                try:
-                    snap = enrich_stock(str(s["code"]).zfill(6), s["name"], float(s["curr_price"]))
-                    s["analysis"] = generate_analysis_text(s["code"], s["name"], float(s["curr_price"]), snap, s["strategy"], max_chars=220)
-                    s["news_attrib"] = (snap.get("attribution") or "").strip() if ATTRIBUTION_ENABLED else ""
-                except Exception:
-                    s["analysis"] = ""
-                    s["news_attrib"] = ""
+        # ─────────────────────────────────────────────────────────────────
+        # 推送策略（用户需求 2026-12-07）：
+        #   1) 每日收盘总结只推【1 条聚合摘要】，不再逐只罗列全部持仓
+        #      （旧版 278 只 × 每3只一段 = 93 条，严重刷屏、内容雷同）；
+        #   2) 止损个股不在每日正文重复推荐，统一【周五整合总结】；
+        #   3) 如需查看个股明细，设 EVENING_DETAIL_MODE=true（默认关闭）。
+        # ─────────────────────────────────────────────────────────────────
+        detail_mode = os.environ.get("EVENING_DETAIL_MODE", "false").lower() in ("true", "1", "yes")
 
         still_active = [s for s in summary_list if s["is_active"]]
         strong_stocks = [s for s in still_active if s["ret_pct"] >= 0]
         weak_stocks = [s for s in still_active if s["ret_pct"] < 0]
-
         avg_ret = (sum(s["ret_pct"] for s in still_active) / len(still_active)) if still_active else 0.0
 
-        # 🧠 真实胜率/归因统一由 Skill 引擎计算（修复旧逻辑只数 WIN 状态、胜率虚低到 7.5% 的 bug）
+        # 🧠 真实胜率/归因统一由 Skill 引擎计算
         if _render_skill_summary is not None:
             try:
                 skill_summary = _render_skill_summary(all_tracker_data, with_attribution=True)
@@ -778,107 +771,88 @@ class EveningReviewAgent:
         else:
             skill_summary = ""
 
-        # 🚨 今日触发离场的标的（需抛售清单）
         closed_today = [s for s in summary_list if s["just_closed_today"]]
-        all_ok = True
 
-        for page, i in enumerate(range(0, len(summary_list), chunk_size), 1):
-            chunk = summary_list[i:i + chunk_size]
-            # 📌 段首显式列出本段个股，避免多段推送内容相似、分不清是哪只
-            seg_names = " ｜ ".join(f"{x['name']}(`{x['code']}`)" for x in chunk)
-            lines = [
-                f"🌙 **【晚间复盘总览】** ({today_str}) [{page}/{total_chunks}]",
-                f"📌 本段个股：{seg_names}",
-                f"-----------------------------------",
-            ]
+        # 📊 Top-N 强弱名单（默认 5）
+        top_n = max(1, int(os.environ.get("EVENING_TOP_N", "5")))
+        def _top(lst, n=None):
+            n = n or top_n
+            lst = sorted(lst, key=lambda x: -abs(float(x.get("ret_pct") or 0)))[:n]
+            return "、".join(f"{x['name']}(`{x['code']}`) {x.get('ret_str','')}" for x in lst) or "无"
 
-            for si, s in enumerate(chunk):
+        # ===== 聚合摘要（每日必推，仅 1 条）=====
+        lines = [
+            f"🌙 **【晚间复盘收盘总结】** ({today_str})",
+            "-----------------------------------",
+            f"📊 活跃持仓 **{len(still_active)}** 只 | 平均收益 `{avg_ret:+.2f}%` | "
+            f"强势 {len(strong_stocks)} / 弱势 {len(weak_stocks)}",
+        ]
+        if strong_stocks:
+            lines.append(f"💪 **强势 Top{top_n}**: {_top(strong_stocks)}")
+        if weak_stocks:
+            lines.append(f"⚠️ **弱势 Top{top_n}**: {_top(weak_stocks)}")
+
+        # 🚨 今日触发离场：仅列名称+代码+收益，不再逐只多维分析
+        if closed_today:
+            lines.append("")
+            lines.append(f"🚨 **今日触发离场 {len(closed_today)} 只**:")
+            for s in closed_today:
+                lines.append(
+                    f"• {s['name']}(`{s['code']}`) 收益 `{s['ret_str']}` | "
+                    f"{s['strategy']} | 触发离场（止损/止盈/到期）"
+                )
+            lines.append("💡 *止损个股将于周五统一整合，期间不再逐日重复。*")
+
+        # 📋 周五：本周止损整合清单
+        weekly_digest = self._weekly_stoploss_digest(all_tracker_data)
+        if weekly_digest:
+            lines.append("")
+            lines.extend(weekly_digest)
+
+        # 🧠 胜率 + 时势
+        if skill_summary:
+            lines.append("")
+            lines.append(skill_summary)
+        if _regime_brief:
+            try:
+                lines.append("")
+                lines.append(_regime_brief(_detect_regime(), with_recommend=True))
+            except Exception:
+                pass
+        lines.append("\n💡 *数据已同步至飞书；如需个股逐只明细，设 EVENING_DETAIL_MODE=true。*")
+
+        full_msg = "\n".join(lines)
+        if not self._send_markdown_parts(full_msg):
+            print("❌ 晚间复盘摘要推送失败，请查看上方错误日志。")
+            return False
+        print("🎉 晚间复盘收盘总结（聚合摘要）已成功推送！")
+
+        # ===== 可选：个股逐只明细（默认关闭）=====
+        if detail_mode:
+            detail_chunks = []
+            for s in summary_list:
                 icon = "🔴" if s["ret_pct"] > 0 else ("🟢" if s["ret_pct"] < 0 else "⚪")
-                notice = " 🚨 **[今日触发离场，建议抛售]**" if s["just_closed_today"] else ""
-                seq = f"【{i + si + 1}/{len(summary_list)}】"  # 全局序号，避免拆段后个股混淆
-
-                line = (
-                    f"{seq}{icon} **{s['name']}** (`{s['code']}`){notice}\n"
-                    f"• 策略: **{s['strategy']}** | 评级: **{s['strength']}**\n"
-                    f"• 最新价: `{s['curr_price']:.2f}元` | 收益: `{s['ret_str']}`\n"
-                    f"• 状态: **{s['status']}** | 持仓: `{s['days']}天`\n"
-                    f"• 止盈 `{s['target_price']:.2f}` / 有效止损 `{s['effective_stop']:.2f}`\n"
+                block = (
+                    f"{icon} **{s['name']}** (`{s['code']}`) | {s['strategy']} | "
+                    f"收益 `{s['ret_str']}` | 持仓 {s['days']}天\n"
+                    f"• 最新价 `{s['curr_price']:.2f}` | 止盈 `{s['target_price']:.2f}` / 止损 `{s['effective_stop']:.2f}`"
                 )
                 if s.get("analysis"):
-                    line += f"• 📊 多维分析: {s['analysis']}\n"
-                else:
-                    line += f"• 归因: {s['reason']}\n"
-                # 📰 新闻-股价归因：消息驱动 or 大市波动（布林线+甄别消息+相对大盘超额）
-                if s.get("news_attrib"):
-                    _at = s["news_attrib"]
-                    if len(_at) > 220:
-                        _at = _at[:220].rstrip() + "…"
-                    line += f"• {_at}\n"
-                # 🏛️ 多 Agent 议会中肯结论（看多/看空/大市/风控 交锋 + 风控终裁，含多空双方辩论）
-                if EVENING_COUNCIL and _council_run and council_brief:
-                    try:
-                        _cp = float(s.get("curr_price") or 0)
-                        _ep = float(s.get("entry_price") or 0)
-                        _ret = float(s.get("ret_pct") or 0)
-                        _holding = {"cost_price": _ep, "pnl_pct": _ret} if _ep > 0 else None
-                        _rep = _council_run(str(s["code"]).zfill(6), s["name"], _cp,
-                                           s.get("strategy", "综合选股"), _holding)
-                        line += council_brief(_rep) + "\n"
-                    except Exception as e:
-                        print(f"⚠️ 议会分析 {s.get('code')} 失败，跳过: {e}")
-                lines.append(line)
+                    block += f"\n• 📊 {s['analysis']}"
+                detail_chunks.append(block)
+            # 每 8 只合并为 1 段，控制条数
+            merge_n = 8
+            for i in range(0, len(detail_chunks), merge_n):
+                seg = detail_chunks[i:i + merge_n]
+                ok = self._send_markdown_parts(
+                    f"🔍 **【持仓明细】** ({i // merge_n + 1}/{(len(detail_chunks) + merge_n - 1) // merge_n})\n"
+                    + "\n".join(seg)
+                )
+                if not ok:
+                    return False
+            print(f"🎉 持仓明细 {len(detail_chunks)} 只已推送。")
 
-            lines.append("-----------------------------------")
-
-            if page == total_chunks:
-                # 🛑 止损清单不再逐日重复罗列（旧逻辑每日列几十只，重复刷屏）。
-                #    改为：周五统一推「本周止损整合清单」，周一~周四静默；
-                #    止损当天仅在本段正文以「🚨 今日触发离场」标注一次。
-                weekly_digest = self._weekly_stoploss_digest(all_tracker_data)
-                if weekly_digest:
-                    lines.extend(weekly_digest)
-                    lines.append("")
-                elif closed_today:
-                    lines.append(
-                        f"🚨 **今日新增离场 {len(closed_today)} 只**（已在正文标注）："
-                        + "、".join(f"{s['name']}(`{s['code']}`)" for s in closed_today)
-                    )
-                    lines.append("💡 *本周止损将于周五统一整合推送，期间不再逐日重复。*")
-                    lines.append("")
-
-                # 📊 持仓强弱：仅列 Top5 + 计数，避免与正文重复罗列几十只股票名
-                def _top(lst, n=5):
-                    lst = sorted(lst, key=lambda x: -abs(float(x.get("ret_pct") or 0)))[:n]
-                    return "、".join(f"{x['name']}(`{x['code']}`)" for x in lst) or "无"
-
-                lines.append("📊 **【持仓强弱筛选】**\n")
-                lines.append(f"• 📈 **当前活跃持仓平均收益率**: `{avg_ret:+.2f}%`")
-                lines.append(f"• 💪 **强势 {len(strong_stocks)} 只**（前5）: {_top(strong_stocks)}")
-                lines.append(f"• ⚠️ **弱势 {len(weak_stocks)} 只**（前5）: {_top(weak_stocks)}\n")
-
-                # 🧠 真实胜率 + 数据驱动归因（来自自动升级的 Skill 引擎）
-                if skill_summary:
-                    lines.append(skill_summary)
-                else:
-                    lines.append("🎯 历史胜率统计暂不可用（Skill 引擎未加载）")
-
-                # 🌍 当前时势 + 策略自适应提示（与早盘共用同一判定缓存）
-                if _regime_brief:
-                    try:
-                        lines.append("")
-                        lines.append(_regime_brief(_detect_regime(), with_recommend=True))
-                    except Exception:
-                        pass
-
-                lines.append("\n💡 *数据已精准同步回填至飞书多维表格*")
-
-            full_msg = "\n".join(lines)
-            if self._send_markdown_parts(full_msg):
-                print(f"🎉 晚间复盘报告 [{page}/{total_chunks}] 已成功推送！")
-            else:
-                print(f"❌ 晚间复盘报告 [{page}/{total_chunks}] 推送失败，请查看上方错误日志。")
-                all_ok = False
-        return all_ok
+        return True
 
 
 if __name__ == "__main__":

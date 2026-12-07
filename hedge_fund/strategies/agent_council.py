@@ -357,6 +357,38 @@ def _operator_conviction(snap: dict, direction: str) -> int:
         score += 10
     elif "净流出" in str(cap) or str(cap).startswith("-"):
         score -= 10
+
+    # —— 技术面 / 盘面实数据（用户要求：多空比例按实际市场数据，不再固定 30/70）——
+    #     即便财务字段"暂无"，也能用布林位置、当日/近周涨跌、量比产生差异化打分。
+    tech = (snap.get("technicals") or {}) if snap else {}
+    try:
+        pct_b = float(tech.get("pct_b", 0.5))
+        # 布林位置：贴近上轨偏多、贴近下轨偏空（0~1 映射到 -12~+12）
+        score += int((pct_b - 0.5) * 24)
+    except (ValueError, TypeError):
+        pass
+    try:
+        day = float(tech.get("day_chg", 0))
+        week = float(tech.get("week_chg", 0))
+        # 当日/近周涨跌：各贡献 ±6（当日）与 ±6（近周），按幅度渐进
+        score += int(max(-6, min(6, day * 2)))
+        score += int(max(-6, min(6, week * 1.2)))
+    except (ValueError, TypeError):
+        pass
+    try:
+        vr = float(tech.get("vol_ratio", 1))
+        # 放量上攻偏多、放量下跌偏空（结合当日方向）
+        day = float(tech.get("day_chg", 0))
+        if vr >= 1.5:
+            score += 5 if day >= 0 else -5
+        elif vr <= 0.6:
+            score -= 2
+    except (ValueError, TypeError):
+        pass
+    # 个股新闻/行业消息数量也纳入（有真实资讯 与 完全无资讯 拉开差距）
+    news_cnt = len(snap.get("news", []) or []) + len(snap.get("industry_news", []) or [])
+    if news_cnt >= 3:
+        score += 2
     # —— 新闻情绪（优先用甄别后分类要点，避免广告/无关噪音计分）——
     digest = snap.get("news_digest") or {}
     if digest:
