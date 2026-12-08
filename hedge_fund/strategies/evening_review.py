@@ -575,8 +575,9 @@ class EveningReviewAgent:
             print("✅ 盘中监控：所有持仓均在安全区间内，无需抛售提醒。")
 
     def _send_markdown_parts(self, content: str) -> bool:
-        """企业微信按 UTF-8 字节安全分段发送（单条上限 4096 字节）。"""
-        parts = split_wechat_message(content, max_bytes=3800) if split_wechat_message else [content]
+        """企业微信按 UTF-8 字节安全分段发送（默认 1800 字节，防折叠/屏蔽）。"""
+        safe_bytes = int(os.environ.get("WECHAT_SAFE_BYTES", "1800"))
+        parts = split_wechat_message(content, max_bytes=safe_bytes) if split_wechat_message else [content]
         if send_wechat_markdown:
             return send_wechat_markdown(WECHAT_WEBHOOK, parts, label="晚间复盘")
         # 极端降级：公共模块缺失时保留检查，确保失败可被入口感知

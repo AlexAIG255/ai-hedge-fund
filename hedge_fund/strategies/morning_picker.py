@@ -1059,47 +1059,72 @@ class MorningStockPickerAgent:
         chunk_headers = []   # 与 message_chunks 同序：拆段时给每段前置的抬头，避免个股混淆
         council_limit = int(os.environ.get("COUNCIL_MAX_STOCKS", "20"))
         total_picks = len(final_items)
+        # 🧱 信息分层：按用户要求「信息要分层，字数太多会被企微屏蔽」，
+        #    每只股票拆成 3 层独立消息，每条只讲一个主题且控制在安全字节内：
+        #      ① 决策层：买卖参数 + 风控（一眼看懂怎么操作）
+        #      ② 基本面层：财报/财务总结/估值/资金/消息（回答为什么）
+        #      ③ 观点层：多空议会 + 消息归因（多方交锋与催化）
+        #    每层带「序号+名称+代码+层名」抬头，拆段后仍能分清属于哪只票哪一层。
+        layered = os.environ.get("WECHAT_LAYERED", "true").lower() in ["true", "1", "yes"]
         for idx, i in enumerate(final_items):
             strat = strategy_name(i.get("strategy_key", i.get("strategy", "")))
-            # 📊 多维分析限长（避免单只消息超 1800 字被拆段，导致多维分析与多空双方分散到两条消息）
+            base = f"【{idx + 1}/{total_picks}】{i['name']}({i['code']})"
+            _snap = i.get("_snap") or {}
             analysis_text = i.get("analysis", i.get("trend_iq_analysis", "")) or ""
-            if len(analysis_text) > 360:
-                analysis_text = analysis_text[:360].rstrip() + "…"
-            chunk = (
-                f"🎯 **【精选个股研报】** **{i['name']}** (`{i['code']}`)\n"
-                f"-----------------------------------\n"
-                f"📌 **匹配策略**: {strat}\n"
-                f"💰 **最新校验价**: `{i['price']}元` ({i.get('pct', '')})\n"
-                f"💵 **建议建仓价**: `{i['suggested_entry']}元` (建仓区间: `{i['entry_range']}`)\n"
-                f"🧠 **TrendIQ 综合评分**: **{i['trend_iq']} 分** | 风控: {i.get('risk_display', '')}\n"
-                f"🛡️ **建议仓位**: `{i.get('suggested_pos', '10.0%')}` | 盈亏比: `{i.get('rr_ratio', '2.0')}`\n"
-                f"🛑 **动态风控**: 止损 `{i['stop_loss']}元` | 止盈目标 `{i['target_price']}元`\n"
-                f"⏳ **持续观察期**: `{get_observation_days(strat)}天`（到点强平）\n"
-                f"💡 **股息率**: {i.get('dividend_yield', '暂无')} | **主力净流入**: {i.get('capital_flow', '暂无')}\n"
-                f"⚠️ **风险提示**: {i.get('risk_hint', '-')}\n"
+
+            if not layered:
+                # 兼容旧版：合并为一条（可能超长被企微折叠，仅作回退）
+                chunk = (
+                    f"🎯 **【精选个股研报】** **{i['name']}** (`{i['code']}`)\n"
+                    f"-----------------------------------\n"
+                    f"📌 **匹配策略**: {strat}\n"
+                    f"💰 **最新校验价**: `{i['price']}元` ({i.get('pct', '')})\n"
+                    f"💵 **建议建仓价**: `{i['suggested_entry']}元` (建仓区间: `{i['entry_range']}`)\n"
+                    f"🧠 **TrendIQ 综合评分**: **{i['trend_iq']} 分** | 风控: {i.get('risk_display', '')}\n"
+                    f"🛡️ **建议仓位**: `{i.get('suggested_pos', '10.0%')}` | 盈亏比: `{i.get('rr_ratio', '2.0')}`\n"
+                    f"🛑 **动态风控**: 止损 `{i['stop_loss']}元` | 止盈目标 `{i['target_price']}元`\n"
+                    f"⏳ **持续观察期**: `{get_observation_days(strat)}天`（到点强平）\n"
+                    f"⚠️ **风险提示**: {i.get('risk_hint', '-')}\n"
+                    f"-----------------------------------\n📊 **多维分析**:\n{analysis_text}"
+                )
+                message_chunks.append(chunk)
+                chunk_headers.append(base)
+                continue
+
+            # ── ① 决策层：买卖参数 + 风控，一眼看懂怎么操作 ──
+            decision = (
+                f"🎯 **{base} · 决策**\n"
+                f"📌 策略: {strat} | 评分: **{i['trend_iq']}分** ({i.get('risk_display', '')})\n"
+                f"💰 现价 `{i['price']}元` ({i.get('pct', '')}) → 建仓 `{i['suggested_entry']}元` [{i['entry_range']}]\n"
+                f"🛡️ 仓位 `{i.get('suggested_pos', '10.0%')}` | 盈亏比 `{i.get('rr_ratio', '2.0')}` | 观察 `{get_observation_days(strat)}天`\n"
+                f"🛑 止损 `{i['stop_loss']}` / 止盈 `{i['target_price']}`\n"
+                f"💡 股息 {i.get('dividend_yield', '暂无')} | 主力 {i.get('capital_flow', '暂无')}\n"
+                f"⚠️ 风险: {i.get('risk_hint', '-')}"
             )
-            # 🏛️ 多 Agent 议会中肯报告（看多/看空/大市/风控 交锋 + 风控终裁），置于多维分析之前，
-            #    确保「多空双方」清晰可见；仅 top N 候选，失败降级跳过
+            message_chunks.append(decision)
+            chunk_headers.append(f"{base}·决策")
+
+            # ── ② 基本面层：财报/财务总结/估值/资金/消息（限长防折叠）──
+            fin_text = analysis_text[:520].rstrip() + ("…" if len(analysis_text) > 520 else "")
+            fundamental = f"📊 **{base} · 基本面（财报/资金/消息）**\n{fin_text}"
+            message_chunks.append(fundamental)
+            chunk_headers.append(f"{base}·基本面")
+
+            # ── ③ 观点层：多空议会 + 消息归因 ──
+            opinion_lines = []
             if _COUNCIL_ENABLED and _council_run and _council_brief and idx < council_limit and i.get("_snap") is not None:
                 try:
                     price_f = float(str(i.get("price", "0")).replace("元", "")) or 0.0
                     rep = _council_run(str(i["code"]), str(i["name"]), price_f, strat, None, i.get("_snap"))
-                    chunk += f"-----------------------------------\n{_council_brief(rep)}\n"
+                    opinion_lines.append(_council_brief(rep))
                 except Exception as e:
                     print(f"⚠️ 议会分析 {i.get('code')} 失败，跳过: {e}")
-            # 📰 新闻-股价归因：判断涨跌是消息驱动还是大市波动（布林线+甄别消息+相对大盘超额）
-            _snap = i.get("_snap") or {}
             attrib = (_snap.get("attribution") or "").strip() if ATTRIBUTION_ENABLED else ""
             if attrib:
-                # 限长，避免整条消息超 1800 字被拆段
-                if len(attrib) > 220:
-                    attrib = attrib[:220].rstrip() + "…"
-                chunk += f"-----------------------------------\n{attrib}\n"
-            # 📊 多维分析（财报/盘面/资金面/消息面）
-            chunk += f"-----------------------------------\n📊 **多维分析（财报/盘面/资金面/消息面）**:\n{analysis_text}"
-            message_chunks.append(chunk)
-            # 抬头：序号 + 股票名 + 代码，拆段后每段都带，避免多只个股消息混淆
-            chunk_headers.append(f"【{idx + 1}/{total_picks}】{i['name']}({i['code']})")
+                opinion_lines.append("📰 **消息归因**: " + (attrib[:280].rstrip() + "…" if len(attrib) > 280 else attrib))
+            if opinion_lines:
+                message_chunks.append(f"🏛️ **{base} · 观点（多空/归因）**\n" + "\n".join(opinion_lines))
+                chunk_headers.append(f"{base}·观点")
 
         # 🌍 把"当前时势 + 推荐策略"作为总览段置于最前（独立抬头，不占用个股序号）
         if REGIME_ADAPTIVE and self.market_regime and _regime_brief:
@@ -1123,13 +1148,14 @@ class MorningStockPickerAgent:
             print("⚠️ 未配置 WECHAT_WEBHOOK（或 .env 未加载），跳过企业微信推送。请确认 .env 中存在有效 webhook。")
             return False
 
-        # 预拆分：按 UTF-8 字节安全分段（企微 markdown 上限 4096 字节，不是字符）
+        # 预拆分：按 UTF-8 字节安全分段（企微 markdown 上限 4096 字节，默认控制在 1800 防折叠/屏蔽）
+        safe_bytes = int(os.environ.get("WECHAT_SAFE_BYTES", "1800"))
         headers = getattr(self, "_last_chunk_headers", None)
         if split_wechat_message:
             flat = []
             for ci, c in enumerate(message_chunks):
                 header = headers[ci] if headers and ci < len(headers) else ""
-                flat.extend(split_wechat_message(c, max_bytes=3800, header=header))
+                flat.extend(split_wechat_message(c, max_bytes=safe_bytes, header=header))
         else:
             flat = message_chunks
 

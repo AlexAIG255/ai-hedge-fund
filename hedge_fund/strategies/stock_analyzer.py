@@ -557,9 +557,10 @@ def summarize_for_feishu(analysis_text: str, limit: int = 300) -> str:
 # 4. 企业微信分段推送工具（防封锁）
 # ──────────────────────────────────────────────────────────────
 # 企业微信群机器人 markdown.content 上限为 4096【字节】（不是字符）。
-# 中文 utf8 通常 3 字节、emoji 4 字节，按 1800 字符切分会超限；统一按字节安全切分。
+# 中文 utf8 通常 3 字节、emoji 4 字节。实测逼近 4096 的长消息在移动端会被折叠/屏蔽，
+# 因此默认单条控制在 1800 字节（约 600 汉字），留出充足余量，配合「信息分层」每条只讲一个主题。
 WECHAT_MARKDOWN_MAX_BYTES = 4096
-WECHAT_SAFE_BYTES = max(512, int(os.environ.get("WECHAT_SAFE_BYTES", "3800")))
+WECHAT_SAFE_BYTES = max(512, int(os.environ.get("WECHAT_SAFE_BYTES", "1800")))
 
 
 def _utf8_prefix_by_bytes(text: str, max_bytes: int) -> str:
