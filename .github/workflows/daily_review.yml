@@ -3,8 +3,8 @@ name: Daily Quant Morning & Evening Workflow
 on:
   workflow_dispatch:
   schedule:
-    - cron: '35 1 * * 1-5'  # 早上选股 (UTC 01:35 = 北京时间 09:35，避开整点高负载)
-    - cron: '5 10 * * 1-5'  # 晚间复盘 (UTC 10:05 = 北京时间 18:05，避开整点高负载)
+    - cron: '37 1 * * 1-5'  # 早上选股 (UTC 01:37 = 北京时间 09:37，非整点避开高负载)
+    - cron: '7 10 * * 1-5'  # 晚间复盘 (UTC 10:07 = 北京时间 18:07，非整点避开高负载)
 
 permissions:
   contents: write
@@ -18,7 +18,7 @@ jobs:
     name: Run Morning Stock Picker
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    if: github.event.schedule == '35 1 * * 1-5' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '37 1 * * 1-5' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,7 +61,7 @@ jobs:
     name: Run Evening Review
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: github.event.schedule == '5 10 * * 1-5' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '7 10 * * 1-5' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
         with:
