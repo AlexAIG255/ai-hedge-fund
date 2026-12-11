@@ -1066,6 +1066,10 @@ class MorningStockPickerAgent:
         #      ③ 观点层：多空议会 + 消息归因（多方交锋与催化）
         #    每层带「序号+名称+代码+层名」抬头，拆段后仍能分清属于哪只票哪一层。
         layered = os.environ.get("WECHAT_LAYERED", "true").lower() in ["true", "1", "yes"]
+        # 🧱 紧凑模式（默认开）：每只股票 1 条消息内用 emoji 分区展示「决策/财务/观点」三层，
+        #    单条控制在 WECHAT_SAFE_BYTES 内既分层防屏蔽，又避免旧版 3 层×N 只 = 25+ 条刷屏。
+        #    设 WECHAT_COMPACT=false 可回退旧的每只 3 条分层模式。
+        compact = os.environ.get("WECHAT_COMPACT", "true").lower() in ["true", "1", "yes"]
         for idx, i in enumerate(final_items):
             strat = strategy_name(i.get("strategy_key", i.get("strategy", "")))
             base = f"【{idx + 1}/{total_picks}】{i['name']}({i['code']})"
@@ -1101,6 +1105,25 @@ class MorningStockPickerAgent:
                 f"💡 股息 {i.get('dividend_yield', '暂无')} | 主力 {i.get('capital_flow', '暂无')}\n"
                 f"⚠️ 风险: {i.get('risk_hint', '-')}"
             )
+
+            if compact:
+                # 单条内把「财务 + 观点」要点压缩追加，保持分层可读性但每只仅 1 条
+                fin_brief = " ".join(analysis_text[:140].split())
+                if fin_brief:
+                    decision += f"\n📊 财务/消息: {fin_brief}{'…' if len(analysis_text) > 140 else ''}"
+                if _COUNCIL_ENABLED and _council_run and idx < council_limit and _snap is not None:
+                    try:
+                        price_f = float(str(i.get("price", "0")).replace("元", "")) or 0.0
+                        rep = _council_run(str(i["code"]), str(i["name"]), price_f, strat, None, _snap)
+                        if _council_brief:
+                            brief = " ".join(_council_brief(rep).split())
+                            decision += f"\n🏛️ {brief[:160]}"
+                    except Exception as e:
+                        print(f"⚠️ 议会分析 {i.get('code')} 失败，跳过: {e}")
+                message_chunks.append(decision)
+                chunk_headers.append(f"{base}·精选")
+                continue
+
             message_chunks.append(decision)
             chunk_headers.append(f"{base}·决策")
 

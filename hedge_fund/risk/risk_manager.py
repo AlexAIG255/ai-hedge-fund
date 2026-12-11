@@ -179,12 +179,27 @@ class RiskManagerAgent:
             is_passed = False
             reject_reasons.append(f"盈亏比不达标 ({rr_ratio:.2f} < 门槛 {strat_config['min_rr_ratio']})")
 
-        if global_env["temperature"] < float(os.environ.get("RISK_COLD_TEMP_THRESHOLD", "25")) \
-                and strategy_key not in ["HIGH_DIVIDEND_LOW_VOL", "MEAN_REVERSION"]:
-            is_passed = False
-            reject_reasons.append(
-                f"全球宏观风险温度极低({global_env['temperature']:.0f}<"
-                f"{os.environ.get('RISK_COLD_TEMP_THRESHOLD', '25')})，仅允许高股息/防御型策略桶建仓")
+        cold_temp = float(os.environ.get("RISK_COLD_TEMP_THRESHOLD", "25"))
+        # 🔧 低温不再一刀切全拦：旧逻辑只放行 HIGH_DIVIDEND_LOW_VOL/MEAN_REVERSION，
+        #    但早盘 8 大策略桶并不包含这两个桶 → 低温时 100% 被拦、早盘彻底停摆无推送。
+        #    新逻辑：低温时仅对"明显追高/高波动"的进攻型策略降权，其余按防御属性放行（仓位已被 position_scale 压低）。
+        cold_mode = os.environ.get("RISK_COLD_MODE", "defensive_allow").lower()
+        if global_env["temperature"] < cold_temp and cold_mode == "strict":
+            # 严格模式（可选）：仅放行防御型策略桶
+            if strategy_key not in ["HIGH_DIVIDEND_LOW_VOL", "MEAN_REVERSION"]:
+                is_passed = False
+                reject_reasons.append(
+                    f"全球宏观风险温度极低({global_env['temperature']:.0f}<{cold_temp})，严格模式仅允许高股息/防御型策略桶建仓")
+        elif global_env["temperature"] < cold_temp and cold_mode == "defensive_allow":
+            # 默认防御放行：低温只拦截"追高型"策略，其余降低仓位后仍允许推送，保证早盘不中断。
+            aggressive = {"TRIPLE_VOLUME", "OVERSOLD_ENGULFING", "OVERSOLD_BOUNCE"}
+            if strategy_key in aggressive:
+                is_passed = False
+                reject_reasons.append(
+                    f"全球宏观风险温度极低({global_env['temperature']:.0f}<{cold_temp})，追高型策略({strategy_key})暂缓")
+            else:
+                # 低温防御：仓位减半后仍放行，保证早盘不中断（is_passed 保持 True）
+                suggested_pos = round(suggested_pos * 0.5, 1)
 
         status_flag = "✅ 允许建仓" if is_passed else "❌ 风控拦截"
         risk_summary = f"{status_flag} | 建议仓位: `{suggested_pos}%` | 盈亏比: `{rr_ratio:.2f}`"

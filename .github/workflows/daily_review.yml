@@ -42,6 +42,13 @@ jobs:
           # 🧪 策略桶与风控参数
           ENABLE_BOTTOM_REVERSAL: "true"
           MAX_PCT_LIMIT: "5.0"
+          PICKS_PER_BUCKET: "2"
+          MAX_DAILY_PICKS: "12"
+          WECHAT_COMPACT: "true"
+          WECHAT_LAYERED: "true"
+          WECHAT_SAFE_BYTES: "1800"
+          RISK_COLD_TEMP_THRESHOLD: "25"
+          RISK_COLD_MODE: "defensive_allow"
           MANUAL_TEST: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: python hedge_fund/strategies/morning_picker.py
 
@@ -85,6 +92,12 @@ jobs:
           # 🧪 策略桶与风控同步配置（保证晚间复盘归因基准一致）
           ENABLE_BOTTOM_REVERSAL: "true"
           MAX_PCT_LIMIT: "5.0"
+          EVENING_DETAIL_MODE: "false"
+          EVENING_TOP_N: "5"
+          EVENING_DIGEST_MAX: "10"
+          EVENING_CLOSED_MAX: "15"
+          STOPLOSS_FRIDAY_DIGEST: "true"
+          WECHAT_SAFE_BYTES: "1800"
           MANUAL_TEST: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: python hedge_fund/strategies/evening_review.py
 

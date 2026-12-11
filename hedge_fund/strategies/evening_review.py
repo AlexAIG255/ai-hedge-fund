@@ -726,15 +726,24 @@ class EveningReviewAgent:
             return []
 
         rows.sort(key=lambda r: r["ret"])  # 亏损最大的排前面，便于复盘
+        total = len(rows)
+        # 🔧 防刷屏：止损整合清单只逐条列出亏损最大的 N 只，其余仅汇总，避免一次推上百条。
+        try:
+            digest_max = max(1, int(os.environ.get("EVENING_DIGEST_MAX", "10")))
+        except (TypeError, ValueError):
+            digest_max = 10
+        shown = rows[:digest_max]
         out = [
-            f"📋 **【本周止损整合清单】** ({monday} ~ {today_s}，共 **{len(rows)}** 只)",
+            f"📋 **【本周止损整合清单】** ({monday} ~ {today_s}，共 **{total}** 只，下方列出亏损最大 {len(shown)} 只)",
             "-----------------------------------",
         ]
-        for i, r in enumerate(rows, 1):
+        for i, r in enumerate(shown, 1):
             out.append(
                 f"{i}. **{r['name']}** (`{r['code']}`) | {r['strategy']} | "
                 f"成本 `{r['entry']:.2f}` → `{r['last']:.2f}` (`{r['ret']:+.2f}%`) | 触发 {r['date']}"
             )
+        if total > len(shown):
+            out.append(f"… 另有 **{total - len(shown)}** 只已止损归档，明细见飞书表格，不再逐条刷屏。")
         out.append("")
         out.append("💡 *以上个股已归档静默：下周一起不再重复推送止损；若重新满足选股策略入选，将重新提示。*")
         return out
@@ -793,15 +802,21 @@ class EveningReviewAgent:
         if weak_stocks:
             lines.append(f"⚠️ **弱势 Top{top_n}**: {_top(weak_stocks)}")
 
-        # 🚨 今日触发离场：仅列名称+代码+收益，不再逐只多维分析
+        # 🚨 今日触发离场：仅列名称+代码+收益，不再逐只多维分析；并限制条数防刷屏
         if closed_today:
+            try:
+                closed_max = max(1, int(os.environ.get("EVENING_CLOSED_MAX", "15")))
+            except (TypeError, ValueError):
+                closed_max = 15
             lines.append("")
-            lines.append(f"🚨 **今日触发离场 {len(closed_today)} 只**:")
-            for s in closed_today:
+            lines.append(f"🚨 **今日触发离场 {len(closed_today)} 只**（下列列出 {min(len(closed_today), closed_max)} 只）:")
+            for s in closed_today[:closed_max]:
                 lines.append(
                     f"• {s['name']}(`{s['code']}`) 收益 `{s['ret_str']}` | "
                     f"{s['strategy']} | 触发离场（止损/止盈/到期）"
                 )
+            if len(closed_today) > closed_max:
+                lines.append(f"… 另有 **{len(closed_today) - closed_max}** 只离场，明细见飞书表格。")
             lines.append("💡 *止损个股将于周五统一整合，期间不再逐日重复。*")
 
         # 📋 周五：本周止损整合清单
